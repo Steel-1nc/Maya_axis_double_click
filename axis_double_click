@@ -1,0 +1,378 @@
+import __main__
+import math
+import maya.cmds as cmds
+import maya.OpenMayaUI as omui
+import maya.api.OpenMaya as om2
+import maya.api.OpenMayaUI as omui2
+
+try:
+    from PySide6 import QtCore, QtGui, QtWidgets
+    from shiboken6 import wrapInstance
+except ImportError:
+    from PySide2 import QtCore, QtGui, QtWidgets
+    from shiboken2 import wrapInstance
+
+DEBUG = True
+PICK_TOL = 14
+MIN_T = 6
+MAX_T = 320
+
+CTX = {
+    "moveSuperContext": ("move", "Move", cmds.manipMoveContext),
+}
+
+ORDER = {
+    6: ["orient", "world", "object", "parent"],
+    2: ["world", "object", "parent", "orient"],
+    0: ["object", "world", "parent", "orient"],
+    1: ["parent", "world", "object", "orient"],
+}
+DEFAULT_ORDER = ["world", "object", "parent", "orient"]
+
+
+# ---------- translation along an axis ----------
+def apply_move(vec, value, axis):
+    d = [vec[0] * value, vec[1] * value, vec[2] * value]
+    if DEBUG:
+        print("apply  | axis=%s | value=%s | world vector=(%.4f, %.4f, %.4f)" % (
+            "XYZ"[axis], value, d[0], d[1], d[2]))
+    cmds.undoInfo(openChunk=True)
+    try:
+        cmds.move(d[0], d[1], d[2], relative=True, worldSpace=True)
+    except Exception as e:
+        cmds.warning("Failed to move: %s" % e)
+    finally:
+        cmds.undoInfo(closeChunk=True)
+
+
+def _global_pos(ev):
+    if hasattr(ev, "globalPosition"):
+        return ev.globalPosition().toPoint()
+    return ev.globalPos()
+
+
+# ---------- Closes when you click outside the window (the click is “ignored”) ----------
+class OutsideClickFilter(QtCore.QObject):
+    def __init__(self, popup):
+        super().__init__(popup)
+        self.popup = popup
+        self.swallowing = False
+
+    def _remove(self):
+        self.swallowing = False
+        try:
+            QtWidgets.QApplication.instance().removeEventFilter(self)
+        except Exception:
+            pass
+
+    def eventFilter(self, obj, ev):
+        try:
+            t = ev.type()
+
+            # After the window closes, we handle the mouse button release
+            if self.swallowing:
+                if t == QtCore.QEvent.MouseButtonRelease:
+                    QtCore.QTimer.singleShot(0, self._remove)
+                    return True
+                if t in (QtCore.QEvent.MouseButtonDblClick,
+                         QtCore.QEvent.MouseButtonPress):
+                    return True
+                return False
+
+            if not self.popup.isVisible():
+                return False
+
+            if t == QtCore.QEvent.MouseButtonPress:
+                if not self.popup.frameGeometry().contains(_global_pos(ev)):
+                    if DEBUG:
+                        print("popup  | Closed by clicking outside the window (the click was not sent to Maya)")
+                    self.swallowing = True
+                    QtCore.QTimer.singleShot(1000, self._remove)  # insurance
+                    self.popup.close()
+                    return True  # Maya This click won't register; the selection remains
+            elif t == QtCore.QEvent.ApplicationDeactivate:
+                if DEBUG:
+                    print("popup  | Closed (app is inactive)")
+                self.popup.close()
+        except Exception as e:
+            print("OutsideClickFilter error:", e)
+        return False
+
+
+# ---------- input box ----------
+class AxisInput(QtWidgets.QLineEdit):
+    def __init__(self, parent, axis, vec):
+        super().__init__(parent)
+        self.axis = axis
+        self.vec = vec
+        self.setWindowFlags(QtCore.Qt.Tool
+                            | QtCore.Qt.FramelessWindowHint
+                            | QtCore.Qt.WindowStaysOnTopHint)
+        self.setFixedWidth(130)
+        self.setPlaceholderText("%s (%s)" % ("XYZ"[axis], cmds.currentUnit(q=True, linear=True)))
+        self.setStyleSheet(
+            "QLineEdit { background:#2b2b2b; color:#eee; border:1px solid #888;"
+            " padding:3px 5px; font-size:13px; }")
+        self.returnPressed.connect(self._apply)
+        self._outside = OutsideClickFilter(self)
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        QtWidgets.QApplication.instance().installEventFilter(self._outside)
+
+    def hideEvent(self, ev):
+        # If the click is “stuck,” the filter will be removed automatically when you release the button
+        if not self._outside.swallowing:
+            QtWidgets.QApplication.instance().removeEventFilter(self._outside)
+        super().hideEvent(ev)
+
+    def keyPressEvent(self, ev):
+        if ev.key() == QtCore.Qt.Key_Escape:
+            self.close()
+            return
+        super().keyPressEvent(ev)
+
+    def _apply(self):
+        txt = self.text().strip().replace(",", ".")
+        try:
+            val = float(txt)
+        except ValueError:
+            cmds.warning("Enter a number, such as 150 or -50")
+            self.selectAll()
+            return
+        self.close()
+        if val != 0.0:
+            apply_move(self.vec, val, self.axis)
+
+
+def open_popup(axis, vec, global_pos):
+    old = getattr(__main__, "_axis_popup", None)
+    if old is not None:
+        try:
+            old.close()
+        except Exception:
+            pass
+    main = wrapInstance(int(omui.MQtUtil.mainWindow()), QtWidgets.QWidget)
+    w = AxisInput(main, axis, vec)
+    w.move(global_pos + QtCore.QPoint(10, 10))
+    w.show()
+    w.raise_()
+    w.activateWindow()
+    w.setFocus()
+    __main__._axis_popup = w
+
+
+# ---------- determination of the axis ----------
+def _gl_widget(panel):
+    v = omui.M3dView()
+    try:
+        omui.M3dView.getM3dViewFromModelPanel(panel, v)
+    except Exception:
+        v = omui.M3dView.getM3dViewFromModelPanel(panel)
+    return wrapInstance(int(v.widget()), QtWidgets.QWidget)
+
+
+def _rot_axes(matrix):
+    axes = []
+    for i in (0, 4, 8):
+        v = om2.MVector(matrix[i], matrix[i + 1], matrix[i + 2])
+        if v.length() < 1e-9:
+            v = om2.MVector(1, 0, 0)
+        axes.append(v.normal())
+    return axes
+
+
+def _sel_transform():
+    objs = cmds.ls(selection=True, objectsOnly=True, long=True) or []
+    if not objs:
+        return None
+    o = objs[-1]
+    if cmds.nodeType(o) != "transform":
+        p = cmds.listRelatives(o, parent=True, fullPath=True)
+        if not p:
+            return None
+        o = p[0]
+    return o
+
+
+def candidate_origins(name, fn, obj):
+    cands = []
+
+    def add(label, p):
+        if p and len(p) == 3:
+            cands.append((label, [float(x) for x in p]))
+
+    try:
+        add("ctx.position", list(fn(name, q=True, position=True)))
+    except Exception:
+        pass
+    trs = cmds.ls(selection=True, type="transform", long=True) or []
+    if trs:
+        pts = [cmds.xform(t, q=True, ws=True, rp=True) for t in trs]
+        add("pivotAvg", [sum(p[i] for p in pts) / len(pts) for i in range(3)])
+    if obj:
+        add("objPivot", list(cmds.xform(obj, q=True, ws=True, rp=True)))
+    return cands
+
+
+def frame_axes(kind, name, fn, obj):
+    ident = [om2.MVector(1, 0, 0), om2.MVector(0, 1, 0), om2.MVector(0, 0, 1)]
+    if kind == "world":
+        return ident
+    if kind == "object" and obj:
+        return _rot_axes(cmds.xform(obj, q=True, ws=True, matrix=True))
+    if kind == "parent" and obj:
+        par = cmds.listRelatives(obj, parent=True, fullPath=True)
+        if not par:
+            return ident
+        return _rot_axes(cmds.xform(par[0], q=True, ws=True, matrix=True))
+    if kind == "orient":
+        try:
+            v = list(fn(name, q=True, orientAxes=True))
+            eul = om2.MEulerRotation(v[0], v[1], v[2])
+            return [a.rotateBy(eul) for a in ident]
+        except Exception:
+            return ident
+    return ident
+
+
+def hit_test(view, origin, step, axes, cx, cy, kx, ky):
+    o = view.worldToView(origin)
+    best, best_perp = None, 1e9
+    dbg = []
+    for i, a in enumerate(axes):
+        e = view.worldToView(origin + a * step)
+        vx, vy = e[0] - o[0], e[1] - o[1]
+        l = math.hypot(vx, vy)
+        if l < 3:
+            dbg.append("%s:skip" % "XYZ"[i])
+            continue
+        ux, uy = vx / l, vy / l
+        wx, wy = cx - o[0], cy - o[1]
+        t = wx * ux + wy * uy
+        perp = abs(wx * uy - wy * ux)
+        dbg.append("%s:t=%.0f,p=%.0f" % ("XYZ"[i], t, perp))
+        if MIN_T * kx < t < MAX_T * kx and perp < PICK_TOL * kx and perp < best_perp:
+            best, best_perp = i, perp
+    return best, " ".join(dbg)
+
+
+def pick_axis(ev, tool, name, fn):
+    """Returns (axis index, axis world vector) or None."""
+    obj = _sel_transform()
+    if not cmds.ls(selection=True):
+        return None
+    panel = cmds.getPanel(underPointer=True)
+    if not panel or cmds.getPanel(typeOf=panel) != "modelPanel":
+        panel = cmds.getPanel(withFocus=True)
+    if not panel or cmds.getPanel(typeOf=panel) != "modelPanel":
+        return None
+    view = omui2.M3dView.getM3dViewFromModelPanel(panel)
+    widget = _gl_widget(panel)
+
+    local = widget.mapFromGlobal(_global_pos(ev))
+    kx = float(view.portWidth()) / max(widget.width(), 1)
+    ky = float(view.portHeight()) / max(widget.height(), 1)
+    cx = local.x() * kx
+    cy = view.portHeight() - local.y() * ky
+
+    mode = None
+    try:
+        mode = fn(name, q=True, mode=True)
+    except Exception:
+        pass
+
+    eye = om2.MFnCamera(view.getCamera()).eyePoint(om2.MSpace.kWorld)
+    frames = ORDER.get(mode, DEFAULT_ORDER)
+
+    result, direction, used_o, used_f = None, None, None, None
+    log = []
+    for olabel, p in candidate_origins(name, fn, obj):
+        origin = om2.MPoint(p[0], p[1], p[2])
+        step = max((eye - origin).length() * 0.2, 1e-3)
+        for kind in frames:
+            axes = frame_axes(kind, name, fn, obj)
+            best, dbg = hit_test(view, origin, step, axes, cx, cy, kx, ky)
+            log.append("[%s|%s] %s -> %s" % (olabel, kind, dbg, None if best is None else "XYZ"[best]))
+            if best is not None:
+                result, direction, used_o, used_f = best, axes[best], olabel, kind
+                break
+        if result is not None:
+            break
+
+    if DEBUG:
+        print("dblclk | %s | mode=%s | origin=%s | frame=%s | picked=%s" % (
+            tool, mode, used_o, used_f, None if result is None else "XYZ"[result]))
+        print("    port=%dx%d widget=%dx%d local=(%d,%d) click_in_port=(%.0f,%.0f)" % (
+            view.portWidth(), view.portHeight(), widget.width(), widget.height(),
+            local.x(), local.y(), cx, cy))
+        if result is None:
+            for line in log[:6]:
+                print("   ", line)
+    if result is None:
+        return None
+    return result, direction
+
+
+# ---------- event filter ----------
+class DblClickFilter(QtCore.QObject):
+    def eventFilter(self, obj, ev):
+        try:
+            if (ev.type() == QtCore.QEvent.MouseButtonDblClick
+                    and ev.button() == QtCore.Qt.LeftButton):
+                info = CTX.get(cmds.currentCtx())
+                if info:
+                    tool, name, fn = info
+                    res = pick_axis(ev, tool, name, fn)
+                    if res is not None:
+                        axis, vec = res
+                        pos = QtCore.QPoint(_global_pos(ev))
+                        QtCore.QTimer.singleShot(
+                            0, lambda a=axis, v=vec, p=pos: open_popup(a, v, p))
+        except Exception as e:
+            print("DblClickFilter error:", e)
+        return False
+
+
+def uninstall():
+    st = getattr(__main__, "_axis_dbl", None)
+    if st:
+        for w in st["widgets"]:
+            try:
+                w.removeEventFilter(st["filter"])
+            except Exception:
+                pass
+    __main__._axis_dbl = None
+    pop = getattr(__main__, "_axis_popup", None)
+    if pop is not None:
+        try:
+            pop.close()
+        except Exception:
+            pass
+    __main__._axis_popup = None
+
+
+def install():
+    uninstall()
+    main = wrapInstance(int(omui.MQtUtil.mainWindow()), QtWidgets.QWidget)
+    filt = DblClickFilter(main)
+    widgets = []
+    for panel in cmds.getPanel(type="modelPanel") or []:
+        roots = []
+        try:
+            roots.append(_gl_widget(panel))
+        except Exception:
+            pass
+        editor = cmds.modelPanel(panel, q=True, modelEditor=True)
+        ptr = omui.MQtUtil.findControl(editor)
+        if ptr:
+            roots.append(wrapInstance(int(ptr), QtWidgets.QWidget))
+        for root in roots:
+            for w in [root] + root.findChildren(QtWidgets.QWidget):
+                w.installEventFilter(filt)
+                widgets.append(w)
+    __main__._axis_dbl = {"filter": filt, "widgets": widgets}
+    print("Axis double-click: installed on %d widgets" % len(widgets))
+
+
+install()
